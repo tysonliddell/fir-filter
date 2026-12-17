@@ -1,71 +1,58 @@
 const std = @import("std");
-const Io = std.Io;
+const c = @import("c_libs.zig");
 
-const fir_filter = @import("fir_filter");
+pub fn main() !void {
+    const sample_rate: f32 = 44100.0;
+    const duration_sec = 10;
+    const num_samples = @as(usize, @intFromFloat(sample_rate)) * duration_sec;
 
-pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
 
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
+    // Allocate and zero-initialize the sample buffer
+    const samples = try allocator.alloc(f32, num_samples);
+    defer allocator.free(samples);
+    @memset(samples, 0.0);
 
-    // Accessing command line arguments:
-    const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
+    // 1. Generate a pure 440 Hz tone
+    addSineWave(samples, 440.0, 0.4, sample_rate);
+
+    // 2. Mix in a high-frequency 8000 Hz tone for the FIR filter to remove
+    addSineWave(samples, 8000.0, 0.4, sample_rate);
+
+    try writeWav("output.wav", samples, 44100);
+    std.debug.print("Saved output.wav\n", .{});
+}
+
+/// Adds a pure sine wave into `buffer` (accumulates so you can layer multiple tones).
+fn addSineWave(buffer: []f32, freq_hz: f32, amplitude: f32, sample_rate: f32) void {
+    const two_pi = 2.0 * std.math.pi;
+
+    for (buffer, 0..) |*sample, n| {
+        const t: f32 = @as(f32, @floatFromInt(n)) / sample_rate;
+        sample.* += amplitude * @sin(two_pi * freq_hz * t);
     }
-
-    // In order to do I/O operations need an `Io` instance.
-    const io = init.io;
-
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
-
-    try fir_filter.printAnotherMessage(stdout_writer);
-
-    try stdout_writer.flush(); // Don't forget to flush!
 }
 
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
-}
-
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
-}
-
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-    // Try command `zig build test --fuzz -Doptimize=ReleaseFast` to see if it manages to fail this test case!
-
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
+fn writeWav(filename: [:0]const u8, samples: []const f32, sample_rate: u32) !void {
+    var format = c.drwav_data_format{
+        .container = c.drwav_container_riff,
+        .format = c.DR_WAVE_FORMAT_IEEE_FLOAT, // Matches Zig's f32 directly
+        .channels = 1, // Mono
+        .sampleRate = sample_rate,
+        .bitsPerSample = 32,
     };
+
+    var wav: c.drwav = undefined;
+    if (c.drwav_init_file_write(&wav, filename.ptr, &format, null) == c.DRWAV_FALSE) {
+        return error.WavInitFailed;
+    }
+    // Always uninit to flush the WAV header byte counts to disk!
+    defer _ = c.drwav_uninit(&wav);
+
+    const frames_written = c.drwav_write_pcm_frames(&wav, samples.len, samples.ptr);
+    if (frames_written != samples.len) {
+        return error.WavWriteIncomplete;
+    }
 }
